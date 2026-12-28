@@ -287,6 +287,7 @@ func resolveParameters(parameters Parameters, steps, requestedTokens int64) (Res
 		Profile: profile, ProfileSchema: profileSchema,
 		Epochs: epochs, RequestedTokens: requestedTokens, Steps: steps, BatchSize: parameters.BatchSize, GradientAccumulation: gradientAccumulation,
 		ComputePrecision: computePrecision, ActivationCheckpointing: parameters.ActivationCheckpointing, Compile: parameters.Compile,
+		CompileMode: parameters.CompileMode,
 		DistributionPolicy: parameters.DistributionPolicy,
 		SequenceLength:     parameters.SequenceLength, LearningRate: parameters.LearningRate,
 		Seed: parameters.Seed, PlannedTokenCapacity: capacity,
