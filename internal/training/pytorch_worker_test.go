@@ -19,7 +19,7 @@ func TestPyTorchWorkerEvaluatesEveryExecutionBoundary(t *testing.T) {
 	}
 	for _, expected := range []string{
 		`eager_compute_loss = self.evaluate_model(self.model, mixed_precision=True, compiled=False)`,
-		`self.evaluate_model(self.model, mixed_precision=True, compiled=True)`,
+		`self.evaluate_model(self.model, mixed_precision=True, compiled=False, compiled_model=evaluation_compiled)`,
 		`if self.parameters.get("compile", False)`,
 		`eager_float32_loss = self.evaluate_model(self.model, mixed_precision=False, compiled=False)`,
 		`self.evaluate_model(artifact_model, mixed_precision=False, compiled=False)`,
@@ -53,7 +53,8 @@ func TestPyTorchWorkerFailsClosedOnArtifactDegradation(t *testing.T) {
 		`"live_compiled_heldout_loss": compiled_loss`,
 		`"live_eager_heldout_loss": eager_float32_loss`,
 		`"publishable_checkpoint_heldout_loss": artifact_loss`,
-		`if abs(compiled_loss - eager_compute_loss) > compile_tolerance:`,
+		`abs(compiled_loss - eager_compute_loss) > compile_tolerance`,
+		`abs(compiled_loss - eager_float32_loss) > compile_reference_tolerance`,
 		`disable compile or correct compiled execution before spending more compute`,
 		`if abs(eager_compute_loss - eager_float32_loss) > precision_tolerance:`,
 		`correct compute-precision behavior before spending more compute`,
@@ -106,7 +107,7 @@ func TestPyTorchWorkerSeparatesResumeAndPortableWeightPrecision(t *testing.T) {
 	for _, expected := range []string{
 		`"model_id": self.begin["model_id"]`,
 		`state.get("model_id") != self.begin["model_id"]`,
-		`portable=False`,
+		`self.save_weight_tensors(weights_path, tensors, weights_kind, step_number, None)`,
 		`self.parameter_dtype if portable else None`,
 		`"storage_dtype": "float32" if storage_dtype is None else self.architecture["parameter_dtype"]`,
 		`self.evaluate_weight_file(checkpoint_path, quantize=True)`,
