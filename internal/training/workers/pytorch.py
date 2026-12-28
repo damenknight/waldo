@@ -1664,6 +1664,12 @@ def prefetched_frames(lines, depth=None):
     queue keeps host memory flat under backpressure.
 
     Set WALDO_INPUT_PREFETCH=0 to disable the overlap and decode inline.
+
+    The reader thread is a daemon: if the consumer abandons this generator
+    mid-stream, the thread can remain blocked on a full queue until the
+    process exits. That is safe in the one-shot training worker, which
+    exits whenever run() raises or returns; do not reuse this generator in
+    a long-lived process without joining the reader.
     """
     if depth is None:
         depth = int(os.environ.get("WALDO_INPUT_PREFETCH", "64"))
@@ -1800,6 +1806,8 @@ def run():
     os.makedirs(artifact_directory, exist_ok=True)
     trainer = None
     ended = False
+    if not distributed or IS_PRIMARY:
+        emit("event", event={"kind": "log", "message": f"worker input prefetch depth {os.environ.get('WALDO_INPUT_PREFETCH', '64')}"})
     for frame in prefetched_frames(stream_lines(distributed, artifact_directory)):
         if frame.get("schema") != PROTOCOL_SCHEMA:
             raise ValueError(f"unsupported worker input schema {frame.get('schema')}")
