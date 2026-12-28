@@ -1217,6 +1217,8 @@ class Trainer:
         # RNG, consumption) so the training loop only pays the copy cost; the
         # multi-gigabyte disk writes then drain on the checkpoint writer thread
         # while training continues. Durability semantics are unchanged.
+        backend = "torchtitan" if self.distributed else "pytorch"
+        revision = TORCHTITAN_REVISION if self.distributed else WORKER_REVISION
         tensors = self.model_state_dict()
         random_state = {
             "cpu": torch.get_rng_state().cpu(),
