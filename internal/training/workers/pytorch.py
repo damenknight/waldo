@@ -10,11 +10,13 @@ import inspect
 import json
 import math
 import os
+import queue
 import shutil
 import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -1650,6 +1652,46 @@ def node_local_stream_path(artifact_directory, node_rank):
     return os.path.join(tempfile.gettempdir(), f"waldo-stream-{identity}.sock")
 
 
+def prefetched_frames(lines, depth=None):
+    """Yield decoded worker-input frames from a bounded reader queue.
+
+    Decoding input frames inline serializes JSON parsing with accelerator
+    work: a prepared micro-batch carries roughly two times the sequence
+    length times the micro-batch token count as JSON numbers, and on fast
+    accelerators decoding that inline can dominate step wall time. Parsing
+    on a reader thread overlaps decoding with the forward and backward
+    passes, which release the GIL while CUDA kernels execute. The bounded
+    queue keeps host memory flat under backpressure.
+
+    Set WALDO_INPUT_PREFETCH=0 to disable the overlap and decode inline.
+    """
+    if depth is None:
+        depth = int(os.environ.get("WALDO_INPUT_PREFETCH", "64"))
+    if depth < 1:
+        for line in lines:
+            yield json.loads(line)
+        return
+    frames = queue.Queue(maxsize=depth)
+
+    def read_frames():
+        try:
+            for line in lines:
+                frames.put(json.loads(line))
+        except BaseException as error:
+            frames.put(error)
+        else:
+            frames.put(None)
+
+    threading.Thread(target=read_frames, name="waldo-input-prefetch", daemon=True).start()
+    while True:
+        item = frames.get()
+        if item is None:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
+
+
 def stream_lines(distributed, artifact_directory):
     """Yield the canonical input stream's lines on every rank.
 
@@ -1758,8 +1800,7 @@ def run():
     os.makedirs(artifact_directory, exist_ok=True)
     trainer = None
     ended = False
-    for line in stream_lines(distributed, artifact_directory):
-        frame = json.loads(line)
+    for frame in prefetched_frames(stream_lines(distributed, artifact_directory)):
         if frame.get("schema") != PROTOCOL_SCHEMA:
             raise ValueError(f"unsupported worker input schema {frame.get('schema')}")
         kind = frame.get("kind")
