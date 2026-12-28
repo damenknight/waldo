@@ -1273,12 +1273,13 @@ class Trainer:
                 torch.save(runtime_payload, runtime_path)
                 write_json(state_path, state_payload)
                 commit_directory(temporary, path)
-                # Artifact hashes read back the committed files; fill the
-                # published record and report from this thread once durable.
+                # Artifact hashes read back the committed files; the temporary
+                # paths were renamed away by commit_directory, so hash the
+                # committed (final) paths.
                 item["artifacts"] = [
-                    artifact(weights_path, self.logical(name + "/model.safetensors")),
-                    artifact(runtime_path, self.logical(name + "/runtime.pt")),
-                    artifact(state_path, self.logical(name + "/state.json")),
+                    artifact(os.path.join(path, "model.safetensors"), self.logical(name + "/model.safetensors")),
+                    artifact(os.path.join(path, "runtime.pt"), self.logical(name + "/runtime.pt")),
+                    artifact(os.path.join(path, "state.json"), self.logical(name + "/state.json")),
                 ]
                 if report:
                     self.report_checkpoint(item)
