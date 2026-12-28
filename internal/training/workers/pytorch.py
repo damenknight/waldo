@@ -7,6 +7,7 @@ import contextlib
 import datetime
 import hashlib
 import inspect
+import itertools
 import json
 import math
 import os
@@ -1670,6 +1671,12 @@ def prefetched_frames(lines, depth=None):
     process exits. That is safe in the one-shot training worker, which
     exits whenever run() raises or returns; do not reuse this generator in
     a long-lived process without joining the reader.
+
+    The source must already be past any distributed-rendezvous work before
+    it is handed to this function: the reader thread performs plain line
+    reads and JSON decodes only. NCCL collectives are not safe from a
+    worker thread, so callers consume the first line on the main thread
+    (see run()).
     """
     if depth is None:
         depth = int(os.environ.get("WALDO_INPUT_PREFETCH", "64"))
@@ -1806,9 +1813,17 @@ def run():
     os.makedirs(artifact_directory, exist_ok=True)
     trainer = None
     ended = False
+    lines = stream_lines(distributed, artifact_directory)
+    # Consume the first line on the main thread: stream_lines performs its
+    # distributed rendezvous (all_gather_object, sibling socket setup) before
+    # the first yield, and NCCL collectives must not run on a worker thread.
+    first_line = next(lines, None)
+    if first_line is None:
+        raise ValueError("worker input ended before begin frame")
+    frame_source = itertools.chain([first_line], lines)
     if not distributed or IS_PRIMARY:
         emit("event", event={"kind": "log", "message": f"worker input prefetch depth {os.environ.get('WALDO_INPUT_PREFETCH', '64')}"})
-    for frame in prefetched_frames(stream_lines(distributed, artifact_directory)):
+    for frame in prefetched_frames(frame_source):
         if frame.get("schema") != PROTOCOL_SCHEMA:
             raise ValueError(f"unsupported worker input schema {frame.get('schema')}")
         kind = frame.get("kind")
