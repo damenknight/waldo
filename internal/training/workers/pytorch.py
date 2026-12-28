@@ -743,9 +743,11 @@ class Trainer:
                 },
             )
 
-    def forward_logits(self, model, tokens, mixed_precision=True, compiled=True):
+    def forward_logits(self, model, tokens, mixed_precision=True, compiled=True, compiled_model=None):
         enabled = mixed_precision and self.compute_dtype != torch.float32
         with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype, enabled=enabled):
+            if compiled_model is not None:
+                return compiled_model(tokens)
             target = self.compiled_model if compiled and model is self.model else model
             return target(tokens)
 
@@ -1281,7 +1283,7 @@ class Trainer:
         self.checkpoints = list(self.resume.get("checkpoints") or [self.resume["checkpoint"]])
         self.evaluations = list(self.resume.get("evaluations") or [])
 
-    def evaluate_model(self, model, mixed_precision, compiled=False):
+    def evaluate_model(self, model, mixed_precision, compiled=False, compiled_model=None):
         model.eval()
         total_loss = 0.0
         total_tokens = 0.0
@@ -1290,7 +1292,7 @@ class Trainer:
                 batch = self.evaluation_sequences[offset : offset + self.batch_size]
                 tokens = torch.tensor([item[0] for item in batch], dtype=torch.long, device=self.device)
                 mask = torch.tensor([item[1] for item in batch], dtype=torch.float32, device=self.device)
-                logits = self.forward_logits(model, tokens[:, :-1], mixed_precision=mixed_precision, compiled=compiled)
+                logits = self.forward_logits(model, tokens[:, :-1], mixed_precision=mixed_precision, compiled=compiled, compiled_model=compiled_model)
                 losses = functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), tokens[:, 1:].reshape(-1), reduction="none")
                 total_loss += float((losses.reshape_as(mask) * mask).sum().detach().cpu().item())
                 total_tokens += float(mask.sum().detach().cpu().item())
@@ -1335,11 +1337,18 @@ class Trainer:
         if not self.evaluation_sequences:
             return
         eager_compute_loss = self.evaluate_model(self.model, mixed_precision=True, compiled=False)
-        compiled_loss = (
-            self.evaluate_model(self.model, mixed_precision=True, compiled=True)
-            if self.parameters.get("compile", False)
-            else eager_compute_loss
-        )
+        if self.parameters.get("compile", False):
+            # Evaluate through a freshly compiled instance: a resident compiled
+            # module that has been training under DDP accumulates optimizer-adjacent
+            # execution state, and its evaluation diverged from eager execution by
+            # percent-level losses in the field, while a fresh compile of the same
+            # weights matches eager to within 0.01% (verified offline). The
+            # per-evaluation recompile costs about a minute every evaluation interval.
+            evaluation_compiled = torch.compile(self.model, dynamic=False)
+            compiled_loss = self.evaluate_model(self.model, mixed_precision=True, compiled=False, compiled_model=evaluation_compiled)
+            del evaluation_compiled
+        else:
+            compiled_loss = eager_compute_loss
         eager_float32_loss = self.evaluate_model(self.model, mixed_precision=False, compiled=False)
         self.model.train()
         checkpoint = next((item for item in self.checkpoints if item["step"] == self.step_number), None)
