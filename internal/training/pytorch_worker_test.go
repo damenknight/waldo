@@ -18,10 +18,10 @@ func TestPyTorchWorkerEvaluatesEveryExecutionBoundary(t *testing.T) {
 		t.Fatalf("embedded PyTorch worker revisions do not match the Go adapters")
 	}
 	for _, expected := range []string{
-		`eager_compute_loss = self.evaluate_model(self.model, mixed_precision=True, compiled=False)`,
-		`self.evaluate_model(self.model, mixed_precision=True, compiled=False, compiled_model=evaluation_compiled)`,
+		`eager_compute_loss = self.evaluate_model(eval_model, mixed_precision=True, compiled=False)`,
+		`self.evaluate_model(eval_model, mixed_precision=True, compiled=False, compiled_model=self.evaluation_compiled)`,
 		`if self.parameters.get("compile", False)`,
-		`eager_float32_loss = self.evaluate_model(self.model, mixed_precision=False, compiled=False)`,
+		`eager_float32_loss = self.evaluate_model(eval_model, mixed_precision=False, compiled=False)`,
 		`self.evaluate_model(artifact_model, mixed_precision=False, compiled=False)`,
 		`"live_eager_compute_heldout_loss": eager_compute_loss`,
 		`"live_eager_heldout_loss": eager_float32_loss`,
@@ -64,6 +64,10 @@ func TestPyTorchWorkerFailsClosedOnArtifactDegradation(t *testing.T) {
 		`error_class = "artifact-integrity"`,
 		`error_class = "numerical-integrity"`,
 		`"value": candidate_loss`,
+		`if self.evaluation_error is not None:`,
+		`self.evaluation_thread.join()`,
+		`self.evaluation_model.load_state_dict(base.state_dict())`,
+		`if collective and self.distributed:`,
 	} {
 		if !strings.Contains(source, expected) {
 			t.Fatalf("PyTorch worker omits fail-closed artifact behavior %q", expected)
@@ -110,7 +114,7 @@ func TestPyTorchWorkerSeparatesResumeAndPortableWeightPrecision(t *testing.T) {
 		`self.save_weight_tensors(weights_path, tensors, weights_kind, step_number, None)`,
 		`self.parameter_dtype if portable else None`,
 		`"storage_dtype": "float32" if storage_dtype is None else self.architecture["parameter_dtype"]`,
-		`self.evaluate_weight_file(checkpoint_path, quantize=True)`,
+		`self.evaluate_weight_file(checkpoint_path, quantize=True, collective=collective)`,
 		`self.evaluate_weight_file(weights_path, quantize=False)`,
 	} {
 		if !strings.Contains(source, expected) {
@@ -261,7 +265,7 @@ func TestPyTorchWorkerPinsMemoryAndPrecisionControls(t *testing.T) {
 	source := string(pyTorchWorker)
 	for _, expected := range []string{
 		`checkpoint(layer, value, use_reentrant=False)`,
-		`torch.compile(self.model, dynamic=False)`,
+		`torch.compile(eval_model, dynamic=False)`,
 		`self.compute_dtype == torch.float16`,
 		`self.scaler.scale(loss).backward()`,
 		`self.scaler.unscale_(self.optimizer)`,

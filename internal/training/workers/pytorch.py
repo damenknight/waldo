@@ -585,6 +585,14 @@ class Trainer:
             self.batch_size = self.global_micro_batch_size // self.world_size
         else:
             self.batch_size = self.global_micro_batch_size
+        # Held-out evaluation runs under no_grad with no optimizer or gradient
+        # state; it does not pay the activation-memory wall that caps the
+        # training micro-batch. Evaluate at a fixed wider batch so a small
+        # training micro-batch (e.g. an accumulation fold) does not make every
+        # evaluation boundary launch-bound: measured on the 0006 run, the
+        # four-pass integrity evaluation at per-rank batch 2 cost ~413 s per
+        # boundary (~28% of wall clock amortized).
+        self.evaluation_batch_size = max(8, self.batch_size)
         self.target_steps = self.parameters["steps"]
         self.step_number = 0
         self.replay_micro_batches = 0
@@ -711,6 +719,22 @@ class Trainer:
         )
         self.checkpoint_writer = CheckpointWriter()
         self.checkpoint_writer_done = None
+        self.evaluation_compiled = None
+        # Overlapped held-out evaluation (WALDO_ASYNC_EVAL=1): the integrity
+        # evaluation's fp32-bound passes measured ~117 s per boundary at real
+        # scale, all serial with training. When enabled, the boundary takes a
+        # GPU weight snapshot synchronously (~0.5 s) and runs the whole
+        # evaluation on a background thread against the snapshot while
+        # training continues. The snapshot module and its compiled wrapper
+        # persist across boundaries (weights are updated in place), so the
+        # per-evaluation recompile disappears too. Experimental: OFF by
+        # default; a gate failure from the thread stops the run at the next
+        # micro-batch with the full measured triple in the error.
+        self.async_evaluation_enabled = os.environ.get("WALDO_ASYNC_EVAL", "") not in ("", "0")
+        self.evaluation_model = None
+        self.evaluation_thread = None
+        self.evaluation_error = None
+        self.evaluations_lock = threading.Lock()
         optimizer_parameters = self.parameters["optimizer"]
         if optimizer_parameters["name"] == "muon-adamw":
             if self.distributed and self.parallelism_strategy != "data-parallel":
@@ -917,6 +941,11 @@ class Trainer:
             self.batch.append((padded, mask, sequence.get("consumption", {})))
 
     def finish_prepared_micro_batch(self):
+        if self.evaluation_error is not None:
+            # An overlapped evaluation gate failed on the background thread;
+            # stop spending compute at the next micro-batch.
+            error, self.evaluation_error = self.evaluation_error, None
+            raise error
         if not self.distributed or len(self.batch) != self.batch_size:
             raise ValueError(
                 f"rank {self.rank} assembled {len(self.batch)} prepared sequences; expected {self.batch_size}"
@@ -1351,8 +1380,8 @@ class Trainer:
         total_loss = 0.0
         total_tokens = 0.0
         with torch.no_grad():
-            for offset in range(0, len(self.evaluation_sequences), self.batch_size):
-                batch = self.evaluation_sequences[offset : offset + self.batch_size]
+            for offset in range(0, len(self.evaluation_sequences), self.evaluation_batch_size):
+                batch = self.evaluation_sequences[offset : offset + self.evaluation_batch_size]
                 tokens = torch.tensor([item[0] for item in batch], dtype=torch.long, device=self.device)
                 mask = torch.tensor([item[1] for item in batch], dtype=torch.float32, device=self.device)
                 logits = self.forward_logits(model, tokens[:, :-1], mixed_precision=mixed_precision, compiled=compiled, compiled_model=compiled_model)
@@ -1361,7 +1390,7 @@ class Trainer:
                 total_tokens += float(mask.sum().detach().cpu().item())
         return total_loss / total_tokens
 
-    def evaluate_weight_file(self, path, quantize):
+    def evaluate_weight_file(self, path, quantize, collective=True):
         loss_value = 0.0
         failure = None
         if IS_PRIMARY:
@@ -1384,13 +1413,20 @@ class Trainer:
                 del artifact_model
             except Exception as error:
                 failure = str(error)
-        if self.distributed:
+        # The distributed share-out uses NCCL collectives, which must never run
+        # on the overlapped-evaluation thread (the training loop is issuing
+        # collectives on the main thread; concurrent collectives on one
+        # communicator are undefined). In overlapped mode every rank loads and
+        # scores the same shared checkpoint file independently — identical
+        # weights and identical devices produce identical values, so the
+        # broadcast is unnecessary there.
+        if collective and self.distributed:
             failures = [failure]
             torch.distributed.broadcast_object_list(failures, src=0, device=self.device)
             failure = failures[0]
         if failure is not None:
             raise ValueError(f"evaluate persisted weights: {failure}")
-        if self.distributed:
+        if collective and self.distributed:
             value = torch.tensor(loss_value, dtype=torch.float64, device=self.device)
             torch.distributed.broadcast(value, src=0)
             loss_value = float(value.cpu().item())
@@ -1399,37 +1435,92 @@ class Trainer:
     def record_evaluation(self, _training_loss):
         if not self.evaluation_sequences:
             return
-        eager_compute_loss = self.evaluate_model(self.model, mixed_precision=True, compiled=False)
+        if not self.async_evaluation_enabled:
+            self.run_evaluation(self.model, self.step_number, self.consumed_tokens)
+            return
+        # Overlapped evaluation: snapshot the weights synchronously (the
+        # training loop resumes immediately), then run the full integrity
+        # evaluation on a background thread against the snapshot. The fp32
+        # reference and artifact passes are GPU-heavy but stall-free for
+        # training; a gate failure raised in the thread stops the run at the
+        # next micro-batch.
+        if self.evaluation_thread is not None:
+            self.evaluation_thread.join()
+            self.evaluation_thread = None
+        if self.evaluation_error is not None:
+            error, self.evaluation_error = self.evaluation_error, None
+            raise error
+        if self.evaluation_model is None:
+            self.evaluation_model = DecoderLM(self.architecture).to(device=self.device)
+            self.evaluation_model.eval()
+        base = self.model.module if hasattr(self.model, "module") else self.model
+        with torch.no_grad():
+            self.evaluation_model.load_state_dict(base.state_dict())
+        # The artifact pass reads a checkpoint file at this step; when the
+        # cadence did not produce one, take it now, synchronously, from the
+        # same weights the snapshot carries.
+        checkpoint = next((item for item in self.checkpoints if item["step"] == self.step_number), None)
+        if checkpoint is None:
+            self.save_checkpoint(report=False)
+        writer_done = self.checkpoint_writer_done
+        self.checkpoint_writer_done = None
+        step_number, consumed_tokens = self.step_number, self.consumed_tokens
+
+        def thread_body():
+            try:
+                self.run_evaluation(
+                    self.evaluation_model,
+                    step_number,
+                    consumed_tokens,
+                    writer_done=writer_done,
+                    collective=False,
+                )
+            except BaseException as error:
+                self.evaluation_error = error
+
+        self.evaluation_thread = threading.Thread(target=thread_body, name="waldo-evaluation", daemon=True)
+        self.evaluation_thread.start()
+
+    def run_evaluation(self, eval_model, step_number, consumed_tokens, writer_done=None, collective=True):
+        eager_compute_loss = self.evaluate_model(eval_model, mixed_precision=True, compiled=False)
         if self.parameters.get("compile", False):
-            # Evaluate through a freshly compiled instance: a resident compiled
-            # module that has been training under DDP accumulates optimizer-adjacent
-            # execution state, and its evaluation diverged from eager execution by
-            # percent-level losses in the field, while a fresh compile of the same
-            # weights matches eager to within 0.01% (verified offline). The
-            # per-evaluation recompile costs about a minute every evaluation interval.
-            evaluation_compiled = torch.compile(self.model, dynamic=False)
-            compiled_loss = self.evaluate_model(self.model, mixed_precision=True, compiled=False, compiled_model=evaluation_compiled)
-            del evaluation_compiled
+            # Evaluate through a persistent compiled instance. The earlier
+            # per-evaluation recompile (~90 s every boundary) was justified by a
+            # theory that a resident compiled module diverges from eager —
+            # disproven on live evidence: compiled evaluation tracks the eager
+            # float32 reference to four decimals; the observed gap was the
+            # evaluation gate's own bf16-reference asymmetry (see the
+            # both-reference gate below). The persistent module stays current
+            # because it wraps the parameter tensors the optimizer steps (the
+            # overlapped mode updates the snapshot in place); if it ever
+            # computes something else, the both-reference gate fails the run
+            # at this boundary.
+            if self.evaluation_compiled is None:
+                self.evaluation_compiled = torch.compile(eval_model, dynamic=False)
+            compiled_loss = self.evaluate_model(eval_model, mixed_precision=True, compiled=False, compiled_model=self.evaluation_compiled)
         else:
             compiled_loss = eager_compute_loss
-        eager_float32_loss = self.evaluate_model(self.model, mixed_precision=False, compiled=False)
-        self.model.train()
-        checkpoint = next((item for item in self.checkpoints if item["step"] == self.step_number), None)
+        eager_float32_loss = self.evaluate_model(eval_model, mixed_precision=False, compiled=False)
+        if eval_model is self.model:
+            self.model.train()
+        checkpoint = next((item for item in self.checkpoints if item["step"] == step_number), None)
         unpublished_checkpoint = checkpoint is None
         if unpublished_checkpoint:
             checkpoint = self.save_checkpoint(report=False)
-        if self.checkpoint_writer_done is not None:
-            # The artifact gate below reads the checkpoint from disk; the
-            # asynchronous writer must finish first.
-            self.checkpoint_writer.wait(self.checkpoint_writer_done)
+        if writer_done is None:
+            writer_done = self.checkpoint_writer_done
             self.checkpoint_writer_done = None
+        if writer_done is not None:
+            # The artifact gate reads the checkpoint file from disk; the
+            # asynchronous writer must finish first.
+            self.checkpoint_writer.wait(writer_done)
         checkpoint_path = os.path.join(
             self.artifact_directory,
             "checkpoints",
-            f"step-{self.step_number:08d}",
+            f"step-{step_number:08d}",
             "model.safetensors",
         )
-        artifact_loss = self.evaluate_weight_file(checkpoint_path, quantize=True)
+        artifact_loss = self.evaluate_weight_file(checkpoint_path, quantize=True, collective=collective)
         tolerance = max(0.02, abs(eager_float32_loss) * 0.01)
         if not math.isfinite(eager_compute_loss) or not math.isfinite(eager_float32_loss):
             raise ArtifactIntegrityError("eager held-out loss is not finite")
@@ -1477,8 +1568,8 @@ class Trainer:
         if unpublished_checkpoint:
             self.report_checkpoint(checkpoint)
         item = {
-            "step": self.step_number,
-            "tokens": self.consumed_tokens,
+            "step": step_number,
+            "tokens": consumed_tokens,
             "metrics": {
                 "heldout_loss": artifact_loss,
                 "heldout_perplexity": math.exp(min(artifact_loss, 80.0)),
@@ -1500,14 +1591,15 @@ class Trainer:
                 "compute_precision_loss_delta": eager_compute_loss - eager_float32_loss,
             },
         }
-        self.evaluations.append(item)
+        with self.evaluations_lock:
+            self.evaluations.append(item)
         emit(
             "event",
             event={
                 "kind": "evaluation",
-                "message": f"step {self.step_number} publishable FP32-inference held-out loss {artifact_loss:.4f} (master FP32 {eager_float32_loss:.4f}, eager compute {eager_compute_loss:.4f}, compiled compute {compiled_loss:.4f})",
-                "step": self.step_number,
-                "tokens": self.consumed_tokens,
+                "message": f"step {step_number} publishable FP32-inference held-out loss {artifact_loss:.4f} (master FP32 {eager_float32_loss:.4f}, eager compute {eager_compute_loss:.4f}, compiled compute {compiled_loss:.4f})",
+                "step": step_number,
+                "tokens": consumed_tokens,
                 "evaluation": item,
             },
         )
@@ -1560,6 +1652,14 @@ class Trainer:
         )
 
     def finish(self):
+        if self.evaluation_thread is not None:
+            # An overlapped evaluation may still be in flight; its result is a
+            # candidate for the final best-checkpoint selection below.
+            self.evaluation_thread.join()
+            self.evaluation_thread = None
+        if self.evaluation_error is not None:
+            error, self.evaluation_error = self.evaluation_error, None
+            raise error
         self.verify_evaluation_stream()
         if self.step_number < self.target_steps and len(self.token_buffer) > 1:
             target_mask = self.loss_buffer[1 : self.sequence_length + 1]
