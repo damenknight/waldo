@@ -1330,7 +1330,7 @@ class Trainer:
             state.get("kind") != "waldo-training-checkpoint"
             or state.get("schema") != 1
             or state.get("backend") != backend_name
-            or state.get("backend_revision") != revision
+            or state.get("backend_revision") != (TORCHTITAN_REVISION if self.distributed else WORKER_REVISION)
             or state.get("model_id") != self.begin["model_id"]
             or state.get("run_id") != self.begin["run_id"]
             or state.get("architecture_sha256") != self.begin["architecture_sha256"]
