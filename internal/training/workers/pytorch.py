@@ -1393,6 +1393,11 @@ class Trainer:
     def evaluate_weight_file(self, path, quantize, collective=True):
         loss_value = 0.0
         failure = None
+        if not collective and not IS_PRIMARY:
+            # Overlapped evaluation runs on the primary rank only. A silent
+            # 0.0 here once tripped the artifact gate on a non-primary rank
+            # and killed a bench run; refuse loudly instead.
+            raise ValueError("overlapped artifact evaluation must run on the primary rank")
         if IS_PRIMARY:
             try:
                 tensors = load_safetensors(path)
@@ -1416,10 +1421,9 @@ class Trainer:
         # The distributed share-out uses NCCL collectives, which must never run
         # on the overlapped-evaluation thread (the training loop is issuing
         # collectives on the main thread; concurrent collectives on one
-        # communicator are undefined). In overlapped mode every rank loads and
-        # scores the same shared checkpoint file independently — identical
-        # weights and identical devices produce identical values, so the
-        # broadcast is unnecessary there.
+        # communicator are undefined). In overlapped mode the primary alone
+        # scores the shared checkpoint file and carries the artifact gate;
+        # non-primary ranks do not evaluate at all (see record_evaluation).
         if collective and self.distributed:
             failures = [failure]
             torch.distributed.broadcast_object_list(failures, src=0, device=self.device)
@@ -1450,21 +1454,34 @@ class Trainer:
         if self.evaluation_error is not None:
             error, self.evaluation_error = self.evaluation_error, None
             raise error
-        if self.evaluation_model is None:
-            self.evaluation_model = DecoderLM(self.architecture).to(device=self.device)
-            self.evaluation_model.eval()
-        base = self.model.module if hasattr(self.model, "module") else self.model
-        with torch.no_grad():
-            self.evaluation_model.load_state_dict(base.state_dict())
         # The artifact pass reads a checkpoint file at this step; when the
         # cadence did not produce one, take it now, synchronously, from the
-        # same weights the snapshot carries.
+        # same weights the snapshot carries. This runs on every rank, on the
+        # main thread, exactly as the synchronous evaluation always did.
         checkpoint = next((item for item in self.checkpoints if item["step"] == self.step_number), None)
         if checkpoint is None:
             self.save_checkpoint(report=False)
         writer_done = self.checkpoint_writer_done
         self.checkpoint_writer_done = None
         step_number, consumed_tokens = self.step_number, self.consumed_tokens
+
+        if self.distributed and not IS_PRIMARY:
+            # Non-primary ranks do not evaluate in overlapped mode. The
+            # artifact pass loads a second copy of the weights, which does
+            # not fit alongside training steady-state memory on every rank
+            # (measured: rank 1 at 24.1 GiB of 24 in accum-1), and the live
+            # passes would recompute the primary's identical numbers anyway
+            # (DDP keeps weights synchronized). The primary's evaluation is
+            # the run's evaluation; its gate failure stops the fleet through
+            # process death, the same way any primary exit does.
+            return
+
+        if self.evaluation_model is None:
+            self.evaluation_model = DecoderLM(self.architecture).to(device=self.device)
+            self.evaluation_model.eval()
+        base = self.model.module if hasattr(self.model, "module") else self.model
+        with torch.no_grad():
+            self.evaluation_model.load_state_dict(base.state_dict())
 
         def thread_body():
             try:
