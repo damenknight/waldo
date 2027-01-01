@@ -720,6 +720,7 @@ class Trainer:
         self.checkpoint_writer = CheckpointWriter()
         self.checkpoint_writer_done = None
         self.evaluation_compiled = None
+        self.evaluation_compiled_source = None
         # Overlapped held-out evaluation (WALDO_ASYNC_EVAL=1): the integrity
         # evaluation's fp32-bound passes measured ~117 s per boundary at real
         # scale, all serial with training. When enabled, the boundary takes a
@@ -1439,7 +1440,16 @@ class Trainer:
     def record_evaluation(self, _training_loss):
         if not self.evaluation_sequences:
             return
-        if not self.async_evaluation_enabled:
+        if not self.async_evaluation_enabled or not self.evaluations:
+            # Synchronous evaluation — the original path — for the FIRST
+            # evaluation of a run and whenever the overlap is disabled. The
+            # first boundary coincides with compile warmup, where an
+            # overlapped evaluation on the primary starved the training
+            # loop's collective progress for longer than the NCCL watchdog
+            # (600 s) and the fleet died on rank 1 (observed on the ae2
+            # bench, 2027-01-01). After the first boundary the warmup is
+            # over and the overlapped machinery is proven; every later
+            # evaluation overlaps.
             self.run_evaluation(self.model, self.step_number, self.consumed_tokens)
             return
         # Overlapped evaluation: snapshot the weights synchronously (the
@@ -1512,8 +1522,15 @@ class Trainer:
             # overlapped mode updates the snapshot in place); if it ever
             # computes something else, the both-reference gate fails the run
             # at this boundary.
-            if self.evaluation_compiled is None:
+            if self.evaluation_compiled is None or self.evaluation_compiled_source is not eval_model:
+                # The persistent compiled wrapper is keyed to the module it
+                # wraps: the first (synchronous) evaluation compiles around
+                # the live model, overlapped evaluations around the snapshot.
+                # Recompiling once on the switch costs a single warm-up, and
+                # a wrapper around the wrong module would compare eager passes
+                # of one module against a compiled pass of another.
                 self.evaluation_compiled = torch.compile(eval_model, dynamic=False)
+                self.evaluation_compiled_source = eval_model
             compiled_loss = self.evaluate_model(eval_model, mixed_precision=True, compiled=False, compiled_model=self.evaluation_compiled)
         else:
             compiled_loss = eager_compute_loss
